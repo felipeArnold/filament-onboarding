@@ -333,6 +333,8 @@ class SubjectOnboarding
         $this->stepProgressQuery()->where('flow_id', $flow->getKey())->delete();
         $this->flowProgressQuery()->where('flow_id', $flow->getKey())->delete();
 
+        $this->manager->forgetProgressCache($this->subject, $this->scope);
+
         $this->flowProgress = null;
         $this->stepProgress = null;
         $this->syncedPanels = [];
@@ -603,7 +605,11 @@ class SubjectOnboarding
      */
     protected function flowProgress(): Collection
     {
-        return $this->flowProgress ??= $this->flowProgressQuery()->get()->keyBy('flow_id');
+        return $this->flowProgress ??= $this->manager->cachedFlowProgress(
+            $this->subject,
+            $this->scope,
+            fn (): Collection => $this->flowProgressQuery()->get()->keyBy('flow_id'),
+        );
     }
 
     /**
@@ -611,7 +617,11 @@ class SubjectOnboarding
      */
     protected function stepProgress(): Collection
     {
-        return $this->stepProgress ??= $this->stepProgressQuery()->get()->keyBy('step_id');
+        return $this->stepProgress ??= $this->manager->cachedStepProgress(
+            $this->subject,
+            $this->scope,
+            fn (): Collection => $this->stepProgressQuery()->get()->keyBy('step_id'),
+        );
     }
 
     protected function flowProgressQuery(): Builder

@@ -7,6 +7,7 @@ namespace Wallacemartinss\FilamentOnboarding;
 use Closure;
 use Illuminate\Database\Eloquent\{Collection, Model};
 use Illuminate\Support\Facades\Cache;
+use RuntimeException;
 use Wallacemartinss\FilamentOnboarding\Conditions\{ConditionRegistry, RecordedCondition};
 use Wallacemartinss\FilamentOnboarding\Models\{OnboardingCondition, OnboardingFlow, OnboardingFlowProgress, OnboardingPreference, OnboardingStep, OnboardingStepProgress};
 
@@ -17,6 +18,29 @@ class OnboardingManager
     protected ?Closure $scopeResolver = null;
 
     protected ?Closure $urlParametersResolver = null;
+
+    /**
+     * Progress rows for a subject+scope, read once per request no matter how
+     * many separate SubjectOnboarding instances ask for them.
+     *
+     * The launcher asks in the layout of every page; a widget, a page or an
+     * action asks again elsewhere on the same request, each building its own
+     * SubjectOnboarding. Every one of them used to run its own
+     * `onboarding_step_progress`/`onboarding_flow_progress` query — the
+     * instance is cheap to build again, the query is not.
+     *
+     * Deliberately not a cache of SubjectOnboarding itself: condition-backed
+     * steps are meant to catch up the moment their condition turns true,
+     * re-checked on every fresh ask (see `SubjectOnboarding::syncConditions()`)
+     * — sharing the instance would share that guard too, and a Note created
+     * mid-request would stop completing its step until the next request.
+     *
+     * @var array<string, Collection<string, OnboardingFlowProgress>>
+     */
+    protected array $flowProgressCache = [];
+
+    /** @var array<string, Collection<string, OnboardingStepProgress>> */
+    protected array $stepProgressCache = [];
 
     public function __construct(protected ConditionRegistry $conditions)
     {
@@ -48,7 +72,7 @@ class OnboardingManager
         $subject ??= $this->resolveSubject();
 
         if (!$subject instanceof Model) {
-            throw new \RuntimeException('Onboarding needs a subject: pass one to Onboarding::for(), or teach it how to find one with Onboarding::resolveSubjectUsing().');
+            throw new RuntimeException('Onboarding needs a subject: pass one to Onboarding::for(), or teach it how to find one with Onboarding::resolveSubjectUsing().');
         }
 
         return new SubjectOnboarding($this, $subject, $scope ?? $this->resolveScope());
@@ -147,7 +171,7 @@ class OnboardingManager
      * page (a visibility check asks the registry, and the registry asks here), and
      * it changes only when somebody writes one.
      *
-     * @return array<string, array{condition: \Closure, label: string}>
+     * @return array<string, array{condition: Closure, label: string}>
      */
     public function recordedConditions(): array
     {
@@ -217,6 +241,46 @@ class OnboardingManager
         $locales = config('filament-onboarding.locales', []);
 
         return filled($locales) ? array_values((array) $locales) : [app()->getLocale()];
+    }
+
+    /**
+     * The flow-progress rows for a subject+scope, queried once and handed
+     * back — as the very same Collection object — to every SubjectOnboarding
+     * that asks about that subject+scope for the rest of the request. A tick
+     * `put()` onto it by one instance is then already there for the next.
+     *
+     * @param  Closure(): Collection<string, OnboardingFlowProgress>  $query
+     * @return Collection<string, OnboardingFlowProgress>
+     */
+    public function cachedFlowProgress(Model $subject, ?Model $scope, Closure $query): Collection
+    {
+        return $this->flowProgressCache[$this->progressCacheKey($subject, $scope)] ??= $query();
+    }
+
+    /**
+     * @param  Closure(): Collection<string, OnboardingStepProgress>  $query
+     * @return Collection<string, OnboardingStepProgress>
+     */
+    public function cachedStepProgress(Model $subject, ?Model $scope, Closure $query): Collection
+    {
+        return $this->stepProgressCache[$this->progressCacheKey($subject, $scope)] ??= $query();
+    }
+
+    /**
+     * A reset starts a subject's journey over — the next ask, whether it is
+     * this instance or a fresh one, must see that, not the collection cached
+     * before the wipe.
+     */
+    public function forgetProgressCache(Model $subject, ?Model $scope): void
+    {
+        $key = $this->progressCacheKey($subject, $scope);
+
+        unset($this->flowProgressCache[$key], $this->stepProgressCache[$key]);
+    }
+
+    protected function progressCacheKey(Model $subject, ?Model $scope): string
+    {
+        return $subject->getMorphClass() . ':' . $subject->getKey() . '|' . ($scope?->getMorphClass() ?? '') . ':' . ($scope?->getKey() ?? '');
     }
 
     /**
